@@ -23,18 +23,22 @@ Images are published for `linux/amd64` and `linux/arm64`:
 ghcr.io/pacnpal/infinite-mac-docker:latest
 ```
 
-## Run it
+## Run locally with Docker
+
+Use this when the browser and Docker are on the same machine. This example
+binds to loopback and uses the bundled systems without downloading the catalog.
 
 ```bash
 docker run -d --name infinite-mac \
-  -p 3127:3127 \
+  -p 127.0.0.1:3127:3127 \
+  -e INFINITE_MAC_IMPORT=none \
   -v /path/to/appdata:/data \
   ghcr.io/pacnpal/infinite-mac-docker:latest
 ```
 
-Or use [`compose.yaml`](compose.yaml): `docker compose -f docker/compose.yaml up -d`.
-
-Then open `http://localhost:3127/`.
+Open `http://127.0.0.1:3127/`. For a full catalog, omit
+`INFINITE_MAC_IMPORT=none` when creating the container. Docker Engine releases
+before 28.0.0 [can expose loopback-published ports to hosts on the same local network](https://docs.docker.com/engine/network/port-publishing/).
 
 ### HTTPS is required for other machines
 
@@ -69,6 +73,21 @@ Use your own hostname, HTTPS entrypoint name and cert resolver. Drop the
 container has to be on the same Docker network as Traefik; if it's on several
 networks, add `traefik.docker.network=<that network>`.
 
+The supplied [`compose.yaml`](compose.yaml) is a Traefik example, not a
+standalone local launch. Before running it, set the labels above for your
+installation and make sure the external Docker network `proxy` already exists
+and Traefik is attached to it. If Traefik uses another network, set
+`networks.proxy.name` in the Compose file to that network's name. Compose will
+not create an external network. Then run:
+
+```bash
+docker compose -f docker/compose.yaml up -d
+```
+
+Open your configured HTTPS hostname. The example also publishes the backend
+HTTP port on the host. If you only use Traefik over the shared Docker network
+and do not need direct host access, you can omit the service's `ports` entry.
+
 Traefik passes the server's `Cross-Origin-*` headers through by default. Don't
 attach a headers middleware that replaces them.
 
@@ -91,6 +110,12 @@ The template maps `/data` to `/mnt/user/appdata/infinite-mac` and runs as
 labels: change the host rule to your domain, and set **Network Type** to the
 custom network your Traefik container uses. If you don't use Traefik, set
 `traefik.enable` to `false`.
+
+Unraid's **WebUI** shortcut opens the raw HTTP port. From another machine, use
+that URL to check the home page or `/_import`, not to test keyboard, mouse or
+Saved HD. For interactive use, open your configured HTTPS hostname and make
+sure the proxy preserves both cross-origin isolation headers above. The
+backend port itself serves HTTP.
 
 ## Settings
 
