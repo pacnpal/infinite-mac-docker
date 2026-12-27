@@ -81,7 +81,10 @@ if [ "$STUB_NO_CONFIG" = 0 ]; then
     printf '{}\\n' > build/infinite_mac/wrangler.json
 fi
 ''')
-        self.stub("wrangler", '''printf "wrangler %s\\n" "$*" >> "$STUB_LOG"
+        self.stub("wrangler", '''case "$*" in
+    *"$DATA_DIR/work/build/infinite_mac/wrangler.json"*) sleep 0.3 ;;
+esac
+printf "wrangler %s\\n" "$*" >> "$STUB_LOG"
 echo "Ready on fixture"
 exec sleep 60
 ''')
@@ -247,7 +250,10 @@ esac
                             f"http://127.0.0.1:{port}/_import.json", timeout=1
                         ) as response:
                             last = json.load(response)
-                        if last["phase"] == expected_phase and last["activeBuild"] == expected_build:
+                        # The status is updated when the child is spawned, not
+                        # when the child has actually executed its command.
+                        launched = expected_build != "full" or str(self.config) in self.log.read_text()
+                        if (last["phase"], last["activeBuild"]) == (expected_phase, expected_build) and launched:
                             break
                     except (OSError, ValueError):
                         pass
@@ -257,6 +263,8 @@ esac
                 self.assertIsNotNone(last)
                 self.assertEqual((last["phase"], last["activeBuild"]),
                                  (expected_phase, expected_build))
+                if expected_build == "full":
+                    self.assertIn(str(self.config), self.log.read_text())
             finally:
                 if server.poll() is None:
                     server.terminate()
