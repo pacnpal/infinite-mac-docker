@@ -39,6 +39,17 @@ main() {
         exit 0
     fi
 
+    # A current stamp is not proof the generated catalog survived a restore.
+    # A placeholder for an enabled catalog would skip the real import and
+    # let GC discard retained media with no references in the rebuilt app.
+    # Fail before changing inputs or builds; do not trigger a large reimport.
+    if [ "$CDROMS" != none ] &&
+        [ "$(read_state cdroms-imported)" = "$cdroms_key" ] &&
+        [ ! -f "$REPO/src/Data/CD-ROMs.json" ]; then
+        echo "Missing generated src/Data/CD-ROMs.json for current CD-ROM import; restore the catalog before rebuilding." >&2
+        return 1
+    fi
+
     sync_source
     cd "$REPO"
 
