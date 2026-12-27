@@ -2,15 +2,18 @@
 """No-download regression tests for import stamp/output recovery.
 
 Run with: python3 docker/tests/test-import-recovery.py
-Wrangler and external build/import commands are stubs; only the real shell
-importer and server status entry point execute against temporary folders.
+Wrangler and external build/import commands are stubs; the real shell
+importer, server status entry point, and optional real GC execute only against
+temporary folders.
 """
 import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -94,7 +97,8 @@ exec sleep 60
 
     def assert_unchanged_inputs(self):
         self.assertEqual((self.work / "disks-imported").read_text(), "D systems=classic\n")
-        self.assertEqual((self.work / "cdroms-imported").read_text(), "C cdroms=none\n")
+        self.assertEqual((self.work / "cdroms-imported").read_text(),
+                         "C cdroms=" + self.env["INFINITE_MAC_CDROMS"] + "\n")
         self.assertEqual(self.saved.read_text(), "keep")
         self.assertNotIn("uv ", self.log.read_text())
 
@@ -134,6 +138,96 @@ exec sleep 60
         self.assertTrue((self.work / "built-from").read_text().startswith("old-source "))
         self.assert_unchanged_inputs()
 
+    def prepare_cdrom_restore(self, enabled=True, catalog_present=False, stamp_current=True):
+        # Real GC sees one retained disk chunk and a tiny synthetic media file.
+        # Both remain inside this test's temporary directory.
+        choice = "all" if enabled else "none"
+        self.env["INFINITE_MAC_CDROMS"] = choice
+        self.cdrom_key = "C cdroms=" + choice
+        self.build_key = "S D systems=classic " + self.cdrom_key
+        write(self.work / "cdroms-imported",
+              (self.cdrom_key if stamp_current else "old") + "\n")
+        write(self.work / "built-from", self.build_key + "\n")
+        self.catalog = self.repo / "src/Data/CD-ROMs.json"
+        self.media = self.repo / ("CD-ROMs/build/media/" + "a" * 64 + ".media")
+        write(self.media, "synthetic retained media")
+        write(self.repo / "src/Data/fixture.dsk.json",
+              json.dumps({"chunks": ["b" * 32]}))
+        self.catalog_text = json.dumps({"fixture": "media/" + "a" * 64 + ".media"})
+        if catalog_present:
+            write(self.catalog, self.catalog_text)
+        else:
+            self.catalog.unlink()
+        shutil.copyfile(DOCKER / "gc.py", self.src / "docker/gc.py")
+        self.stub("python3", 'printf "gc\\n" >> "$STUB_LOG"\n'
+                  + "exec " + shlex.quote(sys.executable) + ' "$@"\n')
+        self.env["STUB_CDROM_CATALOG"] = self.catalog_text
+        # Model only the actual importer's empty placeholder and successful
+        # import output. No network access or real media import.
+        self.stub("uv", """printf "uv %s\\n" "$*" >> "$STUB_LOG"
+case "$*" in
+    "run scripts/import-cd-roms.py placeholder --keep-media")
+        printf '{}\\n' > src/Data/CD-ROMs.json ;;
+    "run scripts/import-cd-roms.py --keep-media")
+        printf '%s' "$STUB_CDROM_CATALOG" > src/Data/CD-ROMs.json ;;
+    *) exit 42 ;;
+esac
+""")
+
+    def test_missing_enabled_catalog_does_not_replace_it_with_placeholder(self):
+        self.prepare_cdrom_restore()
+        result = self.run_import()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CD-ROMs.json", result.stderr)
+        self.assertNotIn("==> Build ready", result.stdout)
+        self.assertFalse(self.catalog.exists())
+        self.assertFalse(self.config.exists())
+        self.assertEqual(self.log.read_text(), "")
+        self.assertEqual(self.media.read_text(), "synthetic retained media")
+        self.assertEqual((self.work / "cdroms-imported").read_text().strip(), self.cdrom_key)
+        self.assertEqual((self.work / "built-from").read_text().strip(), self.build_key)
+        self.assertEqual(self.saved.read_text(), "keep")
+
+    def test_missing_enabled_catalog_preserves_previous_build_on_source_change(self):
+        self.prepare_cdrom_restore()
+        write(self.config, '{"old": true}\n')
+        write(self.work / "built-from", "old-source D systems=classic C cdroms=all\n")
+        result = self.run_import()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.config.read_text(), '{"old": true}\n')
+        self.assertFalse(self.catalog.exists())
+        self.assertTrue(self.media.is_file())
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_retained_enabled_catalog_rebuilds_and_preserves_media(self):
+        self.prepare_cdrom_restore(catalog_present=True)
+        result = self.run_import()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.config.is_file())
+        self.assertEqual(self.catalog.read_text(), self.catalog_text)
+        self.assertEqual(self.media.read_text(), "synthetic retained media")
+        self.assertEqual(self.log.read_text().splitlines(), ["rsync", "npx vp build", "gc"])
+
+    def test_missing_disabled_catalog_uses_placeholder_without_import(self):
+        self.prepare_cdrom_restore(enabled=False)
+        result = self.run_import()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.config.is_file())
+        self.assertEqual(json.loads(self.catalog.read_text()), {})
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "rsync", "uv run scripts/import-cd-roms.py placeholder --keep-media",
+            "npx vp build", "gc"])
+
+    def test_missing_enabled_catalog_with_stale_stamp_imports_normally(self):
+        self.prepare_cdrom_restore(stamp_current=False)
+        result = self.run_import()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.config.is_file())
+        self.assertEqual(self.catalog.read_text(), self.catalog_text)
+        self.assertTrue(self.media.is_file())
+        self.assertEqual((self.work / "cdroms-imported").read_text().strip(), self.cdrom_key)
+        self.assertIn("uv run scripts/import-cd-roms.py --keep-media", self.log.read_text())
+
     def start_server_and_get_status(self, expected_phase, expected_build):
         if shutil.which("node") is None:
             self.skipTest("Node is required for the server status check")
@@ -172,6 +266,26 @@ exec sleep 60
                         server.kill()
                         server.wait()
         self.assert_unchanged_inputs()
+
+    def test_server_reports_failed_without_promoting_missing_enabled_catalog(self):
+        self.prepare_cdrom_restore()
+        self.start_server_and_get_status("failed", "baked")
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.catalog.exists())
+        self.assertTrue(self.media.is_file())
+        self.assertNotIn("npx", self.log.read_text())
+        self.assertNotIn("gc", self.log.read_text())
+
+    def test_current_full_build_without_catalog_keeps_existing_output(self):
+        self.prepare_cdrom_restore()
+        write(self.config, '{"existing": true}\n')
+        result = self.run_import()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("==> Up to date", result.stdout)
+        self.assertEqual(self.config.read_text(), '{"existing": true}\n')
+        self.assertTrue(self.media.is_file())
+        self.assertFalse(self.catalog.exists())
+        self.assertEqual(self.log.read_text(), "")
 
     def test_server_switches_to_recovered_full_build(self):
         self.start_server_and_get_status("done", "full")
