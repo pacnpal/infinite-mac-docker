@@ -32,10 +32,22 @@ main() {
     mkdir -p "$WORK"
     if [ "$(read_state built-from)" = "$build_key" ] &&
         [ "$(read_state disks-imported)" = "$disks_key" ] &&
-        [ "$(read_state cdroms-imported)" = "$cdroms_key" ]; then
+        [ "$(read_state cdroms-imported)" = "$cdroms_key" ] &&
+        has_build "$WORK/build"; then
         delete_downloads_if_asked
         echo "==> Up to date"
         exit 0
+    fi
+
+    # A current stamp is not proof the generated catalog survived a restore.
+    # A placeholder for an enabled catalog would skip the real import and
+    # let GC discard retained media with no references in the rebuilt app.
+    # Fail before changing inputs or builds; do not trigger a large reimport.
+    if [ "$CDROMS" != none ] &&
+        [ "$(read_state cdroms-imported)" = "$cdroms_key" ] &&
+        [ ! -f "$REPO/src/Data/CD-ROMs.json" ]; then
+        echo "Missing generated src/Data/CD-ROMs.json for current CD-ROM import; restore the catalog before rebuilding." >&2
+        return 1
     fi
 
     sync_source
@@ -59,8 +71,10 @@ main() {
         built=true
     fi
 
-    # Source-only changes (an image update that touched neither import).
-    if [ "$built" = false ] && [ "$(read_state built-from)" != "$build_key" ]; then
+    # Source-only changes or a missing compiled build (for example, after
+    # restoring the import stamps and catalogs but not the build directory).
+    if [ "$built" = false ] &&
+        { [ "$(read_state built-from)" != "$build_key" ] || ! has_build "$WORK/build"; }; then
         build_app
     fi
 
@@ -169,6 +183,10 @@ build_app() {
     echo "==> Building the app"
     rm -rf "$REPO/build"
     npx vp build
+    if ! has_build "$REPO/build"; then
+        echo "Build did not produce infinite_mac/wrangler.json" >&2
+        return 1
+    fi
     # The running wrangler serves $WORK/build until server.mjs switches, so the
     # previous build is only removed on the next swap.
     rm -rf "$WORK/build.old"
@@ -178,6 +196,12 @@ build_app() {
     mv "$REPO/build" "$WORK/build"
     write_state built-from "$(cat "$SRC/.source-hash") $(read_state disks-imported) $(read_state cdroms-imported)"
     echo "==> Build ready"
+}
+
+# The server loads this config to start Wrangler on the compiled build.
+# Stamps alone are not proof that the output survived a restore.
+has_build() {
+    [ -f "$1/infinite_mac/wrangler.json" ]
 }
 
 read_state() {
