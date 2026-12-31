@@ -148,6 +148,15 @@ retried on the next start, up to three runs in total. After that, delete
 `/data/work/cdroms-imported` and restart to try again. Your files on the emulated Saved HD disk live in your browser, not on
 the server.
 
+If Wrangler repeatedly exits before the current imported build becomes ready,
+the server tries that build twice, then falls back to the bundled classic
+systems. `/_import` and `/_import.json` report `activeBuild`, the readiness marker status
+(`wranglerReady`), `degraded`, and `runtimeProblem` separately from the import
+phase. A completed or up-to-date import is not proof the full app is serving.
+The rejected build is not retried during that container run unless the importer
+publishes a new build. A restart tries the current build again. Falling back
+does not remove imported files, change import stamps, or trigger a re-import.
+
 ### Updates
 
 After pulling a new image, the next start rebuilds the app (a few seconds) and
