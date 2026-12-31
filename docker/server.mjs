@@ -28,6 +28,7 @@ const STATUS_PATH = path.join(WORK_DIR, "status.json");
 
 const BAKED_BUILD = path.join(APP_DIR, "baked", "build");
 const FULL_BUILD = path.join(WORK_DIR, "build");
+const MAX_FULL_START_FAILURES = 2;
 
 // Searched in order: chunks imported into /data first, then the ones baked
 // into the image (so System 1 through 7.5.5 work while importing).
@@ -45,6 +46,12 @@ let wrangler = null;
 let wranglerReady = false;
 let wranglerRestartTimer = null;
 let activeBuild = null;
+// A Build ready marker means the importer published a distinct artifact,
+// even if its source/settings stamps are unchanged. Do not re-promote a
+// rejected artifact just because the importer subsequently exits successfully.
+let fullBuildAttempt = {failures: 0, problem: null};
+let activeFullBuildAttempt = null;
+let shuttingDown = false;
 let importProcess = null;
 let importState = {phase: "starting", startedAt: new Date().toISOString()};
 
@@ -67,6 +74,7 @@ function main() {
 
     for (const signal of ["SIGTERM", "SIGINT"]) {
         process.on(signal, () => {
+            shuttingDown = true;
             log(`${signal}, shutting down`);
             importProcess?.kill("SIGTERM");
             stopWrangler().then(() => process.exit(0));
@@ -235,7 +243,13 @@ function handleUpgrade(req, socket, head) {
 }
 
 function serveStatus(res, asJson) {
-    const status = {...importState, activeBuild: buildName(activeBuild)};
+    const status = {
+        ...importState,
+        activeBuild: buildName(activeBuild),
+        wranglerReady,
+        degraded: fullBuildAttempt.problem !== null,
+        runtimeProblem: fullBuildAttempt.problem,
+    };
     if (asJson) {
         res.writeHead(200, {
             "Content-Type": "application/json",
@@ -263,10 +277,17 @@ function serveStatus(res, asJson) {
 // --- wrangler ---------------------------------------------------------------
 
 function startWrangler(buildDir) {
+    if (shuttingDown) {
+        return;
+    }
     clearTimeout(wranglerRestartTimer);
     wranglerRestartTimer = null;
     activeBuild = buildDir;
+    const attempt = buildDir === FULL_BUILD ? fullBuildAttempt : null;
+    activeFullBuildAttempt = attempt;
     wranglerReady = false;
+    let becameReady = false;
+    let finished = false;
     const config = path.join(buildDir, "infinite_mac", "wrangler.json");
     log(`starting wrangler on ${buildName(buildDir)} build`);
     const child = spawn(
@@ -289,8 +310,17 @@ function startWrangler(buildDir) {
     );
     wrangler = child;
     const onLine = line => {
-        if (!wranglerReady && line.includes("Ready on")) {
+        if (
+            wrangler === child &&
+            !finished &&
+            !becameReady &&
+            line.includes("Ready on")
+        ) {
+            becameReady = true;
             wranglerReady = true;
+            if (attempt === fullBuildAttempt) {
+                attempt.failures = 0;
+            }
             log(`wrangler ready (${buildName(buildDir)} build)`);
         }
         // The module table wrangler prints at startup is noise.
@@ -300,20 +330,45 @@ function startWrangler(buildDir) {
     };
     readLines(child.stdout, onLine);
     readLines(child.stderr, onLine);
-    child.on("exit", (code, signal) => {
-        if (wrangler !== child) {
-            return; // Replaced on purpose.
+    const onFinished = reason => {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        if (wrangler !== child || shuttingDown) {
+            return; // Replaced or stopped on purpose.
         }
         wranglerReady = false;
-        log(`wrangler exited (${signal ?? code}), restarting in 2s`);
+        if (attempt && attempt !== fullBuildAttempt) {
+            return; // A replacement is already queued by the importer.
+        }
+        let restartBuild = buildDir;
+        if (
+            attempt &&
+            !becameReady &&
+            ++attempt.failures >= MAX_FULL_START_FAILURES
+        ) {
+            attempt.problem =
+                "The full build failed to become ready; falling back to the bundled build.";
+            log(attempt.problem);
+            restartBuild = BAKED_BUILD;
+        }
+        log(
+            `wrangler exited (${reason}), restarting on ${buildName(restartBuild)} build in 2s`
+        );
         wranglerRestartTimer = setTimeout(() => {
             wranglerRestartTimer = null;
-            // Skip if something else started or stopped wrangler meanwhile.
-            if (wrangler === child) {
-                startWrangler(activeBuild);
+            if (
+                wrangler === child &&
+                !shuttingDown &&
+                (!attempt || attempt === fullBuildAttempt)
+            ) {
+                startWrangler(restartBuild);
             }
         }, 2000);
-    });
+    };
+    child.on("error", err => onFinished(err.message));
+    child.on("exit", (code, signal) => onFinished(signal ?? code));
 }
 
 function stopWrangler() {
@@ -322,7 +377,12 @@ function stopWrangler() {
     const child = wrangler;
     wrangler = null;
     wranglerReady = false;
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
+    if (
+        !child ||
+        child.pid === undefined ||
+        child.exitCode !== null ||
+        child.signalCode !== null
+    ) {
         return Promise.resolve();
     }
     return new Promise(resolve => {
@@ -346,6 +406,7 @@ function runImport() {
     const onLine = line => {
         const phase = /^==> (.*)$/.exec(line);
         if (phase && phase[1] === "Build ready") {
+            fullBuildAttempt = {failures: 0, problem: null};
             switchToFullBuild();
         } else if (phase?.[1].startsWith("CD-ROMs imported")) {
             setImportState({cdroms: phase[1]});
@@ -367,7 +428,7 @@ function runImport() {
                 detail: `import.sh exited with ${code}; see the container log`,
                 finishedAt: new Date().toISOString(),
             });
-            log("import failed, still serving the baked build");
+            log("import failed, leaving the current runtime unchanged");
             return;
         }
         setImportState({phase: "done", finishedAt: new Date().toISOString()});
@@ -381,10 +442,24 @@ function runImport() {
 // serialized so back-to-back builds can't leave two wranglers running.
 let switching = Promise.resolve();
 function switchToFullBuild() {
+    const attempt = fullBuildAttempt;
     switching = switching.then(async () => {
+        if (
+            shuttingDown ||
+            attempt !== fullBuildAttempt ||
+            attempt.problem ||
+            (wrangler &&
+                activeBuild === FULL_BUILD &&
+                activeFullBuildAttempt === attempt)
+        ) {
+            return;
+        }
         log("new build ready, switching to it");
         await stopWrangler();
-        startWrangler(FULL_BUILD);
+        // Another Build ready marker or shutdown may have arrived while stopping.
+        if (!shuttingDown && attempt === fullBuildAttempt && !attempt.problem) {
+            startWrangler(FULL_BUILD);
+        }
     });
 }
 

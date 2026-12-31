@@ -6,6 +6,7 @@ Wrangler and external build/import commands are stubs; the real shell
 importer, server status entry point, and optional real GC execute only against
 temporary folders.
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 DOCKER = Path(__file__).resolve().parents[1]
@@ -302,6 +304,166 @@ esac
         self.assertIn(str(self.app / "baked/build/infinite_mac/wrangler.json"), calls)
         self.assertIn(str(self.config), calls)
         self.assertEqual(calls.count("npx vp build"), 1)
+
+    # Serve a tiny real HTTP response through the proxy. The full worker
+    # refuses to start if its fixture dependency is missing.
+    def install_http_wrangler(self, *, full_worker=False):
+        script = self.root / "wrangler_fixture.py"
+        write(script, """import http.server
+import os
+from pathlib import Path
+import sys
+import json
+
+config = Path(sys.argv[sys.argv.index("--config") + 1])
+with open(os.environ["STUB_LOG"], "a") as log:
+    log.write("wrangler " + " ".join(sys.argv[1:]) + "\\n")
+full = config == Path(os.environ["DATA_DIR"]) / "work/build/infinite_mac/wrangler.json"
+fail_once = os.environ.get("STUB_FULL_FAIL_ONCE")
+if full and fail_once and not Path(fail_once).exists():
+    Path(fail_once).write_text("failed once")
+    sys.exit(1)
+if full and not (config.parent / json.loads(config.read_text())["main"]).is_file():
+    print("fixture worker entrypoint missing", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"full" if full else b"baked"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+with http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["WRANGLER_PORT"])), Handler) as server:
+    print("Ready on fixture", flush=True)
+    server.serve_forever()
+""")
+        self.stub("wrangler", "exec " + shlex.quote(sys.executable) + " "
+                  + shlex.quote(str(script)) + ' "$@"\n')
+        write(self.config, '{"main":"fixture-worker.js"}\n')
+        if full_worker:
+            write(self.config.parent / "fixture-worker.js", "fixture")
+
+    @contextlib.contextmanager
+    def runtime_server(self):
+        if shutil.which("node") is None:
+            self.skipTest("Node is required")
+        port, wrangler_port = free_port(), free_port()
+        while wrangler_port == port:
+            wrangler_port = free_port()
+        env = dict(self.env, PORT=str(port), WRANGLER_PORT=str(wrangler_port))
+        with (self.root / "runtime.log").open("w+") as log:
+            server = subprocess.Popen(["node", str(DOCKER / "server.mjs")], env=env,
+                                      stdout=log, stderr=subprocess.STDOUT)
+            try:
+                yield server, port
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
+
+    def read_runtime(self, port):
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/_import.json", timeout=1) as response:
+            status = json.load(response)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1) as response:
+                body = response.read().decode()
+        except urllib.error.HTTPError as exc:
+            body = str(exc.code)
+        return status, body
+
+    def wait_runtime(self, server, port, phase, build, degraded):
+        deadline = time.monotonic() + 9
+        status, body = {}, ""
+        while time.monotonic() < deadline and server.poll() is None:
+            try:
+                status, body = self.read_runtime(port)
+                if (status.get("phase") == phase and status.get("activeBuild") == build
+                        and status.get("wranglerReady") is True and status.get("degraded") == degraded
+                        and body == build):
+                    return status
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        self.fail(f"runtime never reached {(phase, build, degraded)}: {status}, route={body}; "
+                  f"calls={self.log.read_text()}")
+
+    def assert_stays_baked(self, server, port, phase, full_attempts=2):
+        status = self.wait_runtime(server, port, phase, "baked", True)
+        self.assertIn("full build", status["runtimeProblem"].lower())
+        time.sleep(2.2)  # longer than the existing restart interval
+        status, body = self.read_runtime(port)
+        self.assertEqual((status["activeBuild"], status["degraded"], body), ("baked", True, "baked"))
+        self.assertEqual(self.log.read_text().count(str(self.config)), full_attempts)
+        self.assert_unchanged_inputs()
+        self.assertTrue(self.config.is_file())
+
+    def test_current_broken_full_falls_back_despite_up_to_date_import(self):
+        self.install_http_wrangler()
+        with self.runtime_server() as (server, port):
+            self.assert_stays_baked(server, port, "done")
+        self.assertNotIn("npx", self.log.read_text())
+        self.assertNotIn("gc", self.log.read_text())
+        self.assertEqual((self.work / "built-from").read_text().strip(), BUILD_KEY)
+
+    def test_broken_full_with_import_disabled_falls_back(self):
+        self.install_http_wrangler()
+        self.env["INFINITE_MAC_IMPORT"] = "none"
+        with self.runtime_server() as (server, port):
+            self.assert_stays_baked(server, port, "disabled")
+        self.assertNotIn("npx", self.log.read_text())
+
+    def test_valid_full_remains_ready_without_fallback(self):
+        self.install_http_wrangler(full_worker=True)
+        with self.runtime_server() as (server, port):
+            self.wait_runtime(server, port, "done", "full", False)
+            self.assertEqual(self.log.read_text().count(str(self.config)), 1)
+        self.assert_unchanged_inputs()
+
+    def test_full_can_recover_after_one_pre_ready_failure(self):
+        self.install_http_wrangler(full_worker=True)
+        self.env["STUB_FULL_FAIL_ONCE"] = str(self.root / "failed-once")
+        with self.runtime_server() as (server, port):
+            self.wait_runtime(server, port, "done", "full", False)
+            calls = self.log.read_text()
+            self.assertEqual(calls.count(str(self.config)), 2)
+            self.assertNotIn(str(self.app / "baked/build/infinite_mac/wrangler.json"), calls)
+        self.assert_unchanged_inputs()
+
+    def test_broken_promoted_build_falls_back_and_is_not_repromoted_on_done(self):
+        self.install_http_wrangler()
+        self.config.unlink()
+        self.stub("npx", """printf "npx %s\\n" "$*" >> "$STUB_LOG"
+mkdir -p build/infinite_mac
+printf '{"main":"fixture-worker.js"}\\n' > build/infinite_mac/wrangler.json
+""")
+        with self.runtime_server() as (server, port):
+            self.assert_stays_baked(server, port, "done")
+        self.assertEqual(self.log.read_text().count("npx vp build"), 1)
+
+    def test_rejected_full_can_promote_new_build_after_build_ready(self):
+        self.install_http_wrangler()
+        gate = self.root / "repair-gate"
+        self.env["REPAIR_GATE"] = str(gate)
+        # Control timing without downloading anything or changing the stamps:
+        # simulate the importer publishing a new complete replacement.
+        write(self.src / "docker/import.sh", """#!/bin/sh
+set -eu
+while [ ! -f "$REPAIR_GATE" ]; do sleep 0.05; done
+printf fixture > "$DATA_DIR/work/build/infinite_mac/fixture-worker.js"
+echo "==> Build ready"
+""")
+        with self.runtime_server() as (server, port):
+            self.wait_runtime(server, port, "running", "baked", True)
+            write(gate, "go")
+            self.wait_runtime(server, port, "done", "full", False)
+            self.assertEqual(self.log.read_text().count(str(self.config)), 3)
+        self.assert_unchanged_inputs()
 
     def test_server_disabled_does_not_rebuild(self):
         self.env["INFINITE_MAC_IMPORT"] = "none"
