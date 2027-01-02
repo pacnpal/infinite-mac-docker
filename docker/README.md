@@ -40,14 +40,25 @@ Open `http://127.0.0.1:3127/`. For a full catalog, omit
 `INFINITE_MAC_IMPORT=none` when creating the container. Docker Engine releases
 before 28.0.0 [can expose loopback-published ports to hosts on the same local network](https://docs.docker.com/engine/network/port-publishing/).
 
+Already using `http://localhost:3127/`? Keep using that exact address in the
+same browser profile if it still reaches the container. Saved HD belongs to
+the browser origin (scheme, hostname and port), not to `/data`. Before changing
+to `127.0.0.1`, a different port or an HTTPS hostname, open a supported emulator
+at the old address and use **Settings → Saved HD → Export…** to save a
+`.infinitemacdisk` backup. At the new address, export any existing Saved HD
+first, then use **Import…** to load the old backup. Both operations require
+shutting down the emulator, and importing overwrites the destination Saved HD.
+Verify your files at the new address before clearing any old site data; a
+container or `/data` backup alone does not include Saved HD.
+
 ### HTTPS is required for other machines
 
 Browsers only allow the features the emulator relies on (SharedArrayBuffer and
-service workers) on HTTPS or `localhost`. Over plain HTTP from another machine,
-such as `http://tower:3127`, the Mac still boots, but keyboard and mouse input
-don't work and the Saved HD disk is missing. Put the container behind your
-reverse proxy (SWAG, Nginx Proxy Manager, Caddy, Traefik, a Cloudflare Tunnel,
-Tailscale Serve, and so on).
+service workers) on HTTPS or loopback addresses such as `localhost` and
+`127.0.0.1`. Over plain HTTP from another machine, such as `http://tower:3127`,
+the Mac still boots, but keyboard and mouse input don't work and the Saved HD
+disk is missing. Put the container behind your reverse proxy (SWAG, Nginx Proxy
+Manager, Caddy, Traefik, a Cloudflare Tunnel, Tailscale Serve, and so on).
 
 The proxy must pass these response headers through unchanged:
 
